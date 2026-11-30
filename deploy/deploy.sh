@@ -19,15 +19,53 @@ done
 [[ "$EUID" -eq 0 ]] || { echo 'Run as root with restricted deployment-directory access (Nginx reload requires it).' >&2; exit 1; }
 ENV_FILE="$ROOT/.env.production"
 COMPOSE_FILE="$ROOT/docker-compose.prod.yml"
+BANK_COMPOSE_FILE=''
+api_port() {
+  local port
+  port="$(sed -n 's/^API_HOST_PORT=//p' "$1" | tail -n 1)"
+  port="${port:-3000}"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || { echo 'API_HOST_PORT must be an integer from 1 to 65535' >&2; return 1; }
+  printf '%s' "$port"
+}
+bank_asset_dir() {
+  sed -n 's/^QUESTION_BANK_HOST_ASSET_DIR=//p' "$1" | tail -n 1
+}
+validate_bank_asset_dir() {
+  local dir="$1" meta mode uid
+  [[ -n "$dir" ]] || return 0
+  [[ "$dir" == /* ]] || { echo 'QUESTION_BANK_HOST_ASSET_DIR must be an absolute path' >&2; return 1; }
+  [[ -d "$dir" ]] || { echo "QUESTION_BANK_HOST_ASSET_DIR directory does not exist: $dir" >&2; return 1; }
+  meta="$(stat -c '%A %u' "$dir")" || return 1
+  mode="${meta%% *}"
+  uid="${meta##* }"
+  if [[ "$mode" == ???????r?x ]] || { [[ "$uid" == 1000 ]] && [[ "$mode" == ?r?x?????? ]]; }; then
+    return 0
+  fi
+  echo "QUESTION_BANK_HOST_ASSET_DIR must be readable and searchable by UID 1000 (node): $dir (run: chmod -R a+rX $dir)" >&2
+  return 1
+}
 if [[ "$MODE" == rollback ]]; then
   TARGET_SNAPSHOT="$(readlink -f "${ZH_ROLLBACK_SNAPSHOT:-/nonexistent}")"
   [[ "$TARGET_SNAPSHOT" == "$ROOT/state/snapshots/"* && -f "$TARGET_SNAPSHOT/version" && "$(<"$TARGET_SNAPSHOT/version")" == "$VERSION" && -f "$TARGET_SNAPSHOT/image" ]] || { echo 'A matching successful rollback snapshot is required' >&2; exit 1; }
   ENV_FILE="$TARGET_SNAPSHOT/env"
   COMPOSE_FILE="$TARGET_SNAPSHOT/compose.yml"
+  if [[ -n "$(bank_asset_dir "$ENV_FILE")" ]]; then
+    BANK_COMPOSE_FILE="$TARGET_SNAPSHOT/compose.bank.yml"
+    [[ -f "$BANK_COMPOSE_FILE" ]] || { echo 'Missing bank compose configuration in rollback snapshot' >&2; exit 1; }
+  fi
+else
+  if [[ -n "$(bank_asset_dir "$ENV_FILE")" ]]; then
+    BANK_COMPOSE_FILE="$ROOT/docker-compose.bank.yml"
+    [[ -f "$BANK_COMPOSE_FILE" ]] || { echo 'Missing docker-compose.bank.yml for QUESTION_BANK_HOST_ASSET_DIR' >&2; exit 1; }
+  fi
 fi
 [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" ]] || { echo 'Missing production configuration' >&2; exit 1; }
 [[ "$(stat -c '%a' "$ENV_FILE")" == 600 ]] || { echo '.env.production must have mode 600' >&2; exit 1; }
 [[ "$(stat -c '%u' "$ENV_FILE")" == 0 ]] || { echo '.env.production must be owned by root' >&2; exit 1; }
+api_port "$ENV_FILE" >/dev/null
+BANK_ASSET_DIR="$(bank_asset_dir "$ENV_FILE")"
+validate_bank_asset_dir "$BANK_ASSET_DIR"
+export QUESTION_BANK_HOST_ASSET_DIR="$BANK_ASSET_DIR"
 IMAGE_REPO="$(sed -n 's/^IMAGE_REPO=//p' "$ENV_FILE")"
 [[ "$IMAGE_REPO" =~ ^ghcr\.io/[a-z0-9._-]+/[a-z0-9._-]+$ ]] || { echo 'IMAGE_REPO must be a lowercase GHCR repository' >&2; exit 1; }
 for key in DATABASE_URL JWT_SECRET CORS_ORIGINS COOKIE_SECURE; do
@@ -49,11 +87,18 @@ nginx -t
 export ZH_ENV_FILE="$ENV_FILE"
 export API_IMAGE="$IMAGE_REPO:$VERSION"
 if [[ "$MODE" == rollback ]]; then export API_IMAGE="$(<"$TARGET_SNAPSHOT/image")"; fi
-compose() { docker compose --project-name zhian-api --env-file "$ZH_ENV_FILE" -f "$COMPOSE_FILE" "$@"; }
+compose() {
+  local args=(--project-name zhian-api --env-file "$ZH_ENV_FILE" -f "$COMPOSE_FILE")
+  if [[ -n "$BANK_COMPOSE_FILE" ]]; then
+    args+=(-f "$BANK_COMPOSE_FILE")
+  fi
+  docker compose "${args[@]}" "$@"
+}
 ready() {
-  local i
+  local i port
+  port="$(api_port "$ZH_ENV_FILE")" || return 1
   for ((i=0;i<30;i++)); do
-    if curl --fail --silent --show-error --max-time 3 http://127.0.0.1:3000/ready >/dev/null 2>&1; then return 0; fi
+    if curl --noproxy '*' --fail --silent --show-error --max-time 3 "http://127.0.0.1:$port/ready" >/dev/null 2>&1; then return 0; fi
     sleep 2
   done
   return 1
@@ -76,6 +121,11 @@ recover() {
       export API_IMAGE="$(<"$OLD_SNAPSHOT/image")"
       export ZH_ENV_FILE="$OLD_SNAPSHOT/env"
       COMPOSE_FILE="$OLD_SNAPSHOT/compose.yml"
+      BANK_COMPOSE_FILE=''
+      if [[ -n "$(bank_asset_dir "$ZH_ENV_FILE")" && -f "$OLD_SNAPSHOT/compose.bank.yml" ]]; then
+        BANK_COMPOSE_FILE="$OLD_SNAPSHOT/compose.bank.yml"
+      fi
+      export QUESTION_BANK_HOST_ASSET_DIR="$(bank_asset_dir "$ZH_ENV_FILE")"
       if compose up -d --no-deps --force-recreate api && ready && nginx -t && systemctl reload nginx; then
         echo "Recovered previous API: $(<"$OLD_SNAPSHOT/version"). Database was NOT rolled back."
       else
@@ -112,6 +162,9 @@ systemctl is-active --quiet nginx
 SNAPSHOT="$ROOT/state/snapshots/$RUN_ID-$VERSION"
 mkdir "$SNAPSHOT"
 cp "$COMPOSE_FILE" "$SNAPSHOT/compose.yml"
+if [[ -n "$BANK_COMPOSE_FILE" ]]; then
+  cp "$BANK_COMPOSE_FILE" "$SNAPSHOT/compose.bank.yml"
+fi
 cp "$ZH_ENV_FILE" "$SNAPSHOT/env"
 printf '%s\n' "$VERSION" > "$SNAPSHOT/version"
 printf '%s\n' "$API_IMAGE" > "$SNAPSHOT/image"

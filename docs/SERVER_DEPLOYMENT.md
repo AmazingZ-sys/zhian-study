@@ -1,8 +1,8 @@
 # 腾讯云 Ubuntu + Docker：知岸后端部署与前后端联调
 
-适用：已有腾讯云 Ubuntu 服务器和 Docker，用同一台服务器运行 PostgreSQL 与 API，前端改为 Vercel 托管。服务器不需要 Node.js 或 pnpm。本文使用已经发布并核验的 `v1.0.2` 镜像，不在服务器重新编译项目。
+适用：已有腾讯云 Ubuntu 服务器和 Docker，用同一台服务器运行 PostgreSQL 与 API，前端改为 Vercel 托管。服务器不需要 Node.js 或 pnpm。本文以已发布的 `v1.1.0` 镜像为例，不在服务器重新编译项目。
 
-服务器指南更新：2026-11-03。镜像已通过 CI、数据库容器冒烟和双架构 manifest 校验；以下服务器命令由你执行，尚未在你的实际服务器验收。
+服务器指南更新：2026-11-30。镜像已通过 CI、数据库容器冒烟和双架构 manifest 校验；下文包含生产升级、题库挂载与一次导题步骤。
 
 ## 1. 域名和部署结构
 
@@ -288,12 +288,33 @@ systemctl status certbot.timer --no-pager
 certbot renew --dry-run
 ```
 
-## 6. 部署 API v1.0.2
+## 6. 部署 API 与挂载题库图片
+
+`deploy.sh` 原生读取 `.env.production` 中的两项可选配置：
+
+- `API_HOST_PORT`：宿主机绑定端口，默认 `3000`；若 3000 已被其他服务占用，可设为例如 `3100`（需同步调整 Nginx upstream）。就绪探测使用 `curl --noproxy '*'`，避免宿主机全局代理拦截 `127.0.0.1`。
+- `QUESTION_BANK_HOST_ASSET_DIR`：宿主机题库图片绝对路径（例如 `/opt/zhian-bank/assets`）。设置后，`deploy.sh` 会自动校验该目录对容器内非 root 用户 `node`（UID `1000`）可读可执行（可通过 `chmod -R a+rX /opt/zhian-bank` 授权），并自动附加 `-f docker-compose.bank.yml` 将图片只读挂载至 `/app/question-bank-assets`，同时在每次成功快照中保存 `compose.bank.yml` 以便跨版本回滚。
 
 ```bash
 cd /opt/zhian
-./deploy.sh v1.0.2
+./deploy.sh v1.1.0
 ```
+
+如需将离线导出的题库包导入生产库（需先完成上面 `deploy.sh` 的数据库迁移），将 `manifest.json` 与四份 `.jsonl` 上传到例如 `/opt/zhian-bank/export`（同样对 UID `1000` 只读可读），复用已锁定的生产镜像执行一次性事务导入：
+
+```bash
+export API_IMAGE="$(cat /opt/zhian/state/current/image)"
+export ZH_ENV_FILE="/opt/zhian/.env.production"
+docker compose --project-name zhian-api \
+  --env-file "$ZH_ENV_FILE" \
+  -f /opt/zhian/docker-compose.prod.yml \
+  -f /opt/zhian/docker-compose.bank.yml \
+  run --rm --no-deps \
+  -v /opt/zhian-bank/export:/import:ro \
+  api node dist/import-question-bank.js --input /import
+```
+
+导入成功并验收后，可删除临时导题目录 `/opt/zhian-bank/export`，保留 `/opt/zhian-bank/assets`。
 
 脚本校验权限和生产配置、拉取镜像并锁定 digest、执行 Drizzle 迁移、启动 API、检查 `/ready`、重载 Nginx，并保存成功快照。它不会创建数据库、默认账户或演示内容。
 
